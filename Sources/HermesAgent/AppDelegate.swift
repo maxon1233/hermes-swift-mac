@@ -16,6 +16,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     var tunnelManager: TunnelManager!
     var splashWindow: SplashWindowController!
+    /// Coalesces reconnect requests while an old SSH process is relinquishing
+    /// its local listener. The newest request starts only after that handoff.
+    private var pendingTunnelStart: (() -> Void)?
+    private var waitingForPreviousTunnelExit = false
+    private var tunnelStartGeneration = 0
     /// Tracks the next cascade origin for non-first windows. Set by
     /// `cascadeTopLeft(from:)` in openBrowser so rapid Cmd+N produces a clean diagonal
     /// stack rather than every new window cascading from the same key-window position.
@@ -257,6 +262,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func startTunnel() {
+        tunnelStartGeneration += 1
+        let generation = tunnelStartGeneration
         let defaults = UserDefaults.standard
         let connectionMode = defaults.string(forKey: "connectionMode") ?? "direct"
         let targetURL = defaults.string(forKey: "targetURL") ?? defaultTargetURL
@@ -283,84 +290,112 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         errorWindow?.close()
         errorWindow = nil
-        tunnelManager?.stop()
 
-        if connectionMode == "ssh" {
-            let user = defaults.string(forKey: "sshUser") ?? defaultSSHUser
-            let host = defaults.string(forKey: "sshHost") ?? defaultSSHHost
-            let localPort = Int(defaults.string(forKey: "localPort") ?? defaultLocalPort) ?? 8787
-            let remotePort = Int(defaults.string(forKey: "remotePort") ?? defaultRemotePort) ?? 8787
+        let beginConnection: () -> Void = { [weak self] in
+            guard let self = self, self.tunnelStartGeneration == generation else { return }
+            if connectionMode == "ssh" {
+                let user = defaults.string(forKey: "sshUser") ?? self.defaultSSHUser
+                let host = defaults.string(forKey: "sshHost") ?? self.defaultSSHHost
+                let localPort = Int(defaults.string(forKey: "localPort") ?? self.defaultLocalPort) ?? 8787
+                let remotePort = Int(defaults.string(forKey: "remotePort") ?? self.defaultRemotePort) ?? 8787
 
-            // Forward to 127.0.0.1 rather than "localhost" on the remote side.
-            // On some servers /etc/hosts maps "localhost" to ::1 first, so ssh
-            // would try [::1]:<port> and miss IPv4-only dev servers (hermes-webui
-            // binds to 127.0.0.1 by default), resulting in a connection reset.
-            tunnelManager = TunnelManager(
-                user: user,
-                host: host,
-                localPort: localPort,
-                remoteHost: "127.0.0.1",
-                remotePort: remotePort
-            )
+                // Forward to 127.0.0.1 rather than "localhost" on the remote side.
+                // On some servers /etc/hosts maps "localhost" to ::1 first, so ssh
+                // would try [::1]:<port> and miss IPv4-only dev servers (hermes-webui
+                // binds to 127.0.0.1 by default), resulting in a connection reset.
+                let manager = TunnelManager(
+                    user: user,
+                    host: host,
+                    localPort: localPort,
+                    remoteHost: "127.0.0.1",
+                    remotePort: remotePort
+                )
+                self.tunnelManager = manager
 
-            tunnelManager.onStatusChange = { [weak self] status in
-                guard let self = self else { return }
-                self.browserWindows.forEach { $0.updateStatus(status, host: host, port: localPort) }
-            }
+                manager.onStatusChange = { [weak self] status in
+                    guard let self = self, self.tunnelManager === manager else { return }
+                    self.browserWindows.forEach { $0.updateStatus(status, host: host, port: localPort) }
+                }
 
-            tunnelManager.start {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    self.splashWindow.close()
-                    if self.tunnelManager.status == .connected {
-                        if reuseWindows && !self.browserWindows.isEmpty {
-                            // Fix #10: reuse every existing WKWebView for session continuity.
-                            for win in self.browserWindows {
-                                win.reconnectInPlace(targetURL: targetURL)
+                manager.start { [weak self, weak manager] in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        guard let self = self, let manager = manager,
+                              self.tunnelStartGeneration == generation,
+                              self.tunnelManager === manager else { return }
+                        self.splashWindow.close()
+                        if manager.status == .connected {
+                            if reuseWindows && !self.browserWindows.isEmpty {
+                                // Fix #10: reuse every existing WKWebView for session continuity.
+                                for win in self.browserWindows {
+                                    win.reconnectInPlace(targetURL: targetURL)
+                                }
+                                self.browserWindows.last?.window?.makeKeyAndOrderFront(nil)
+                                self.setOfflineBadge(false)
+                            } else {
+                                self.openBrowser(
+                                    targetURL: targetURL,
+                                    mode: "ssh",
+                                    sshHost: host,
+                                    localPort: localPort
+                                )
                             }
-                            self.browserWindows.last?.window?.makeKeyAndOrderFront(nil)
-                            self.setOfflineBadge(false)
                         } else {
-                            self.openBrowser(
-                                targetURL: targetURL,
-                                mode: "ssh",
-                                sshHost: host,
-                                localPort: localPort
-                            )
+                            // Reconnect failed: drop the hidden windows so showErrorWindow's
+                            // close-all sweep operates on a clean array.
+                            self.browserWindows.removeAll()
+                            self.showErrorWindow(targetURL: targetURL, mode: "ssh")
                         }
-                    } else {
-                        // Reconnect failed: drop the hidden windows so showErrorWindow's
-                        // close-all sweep operates on a clean array.
-                        self.browserWindows.removeAll()
-                        self.showErrorWindow(targetURL: targetURL, mode: "ssh")
+                    }
+                }
+            } else {
+                self.tunnelManager = nil
+                self.preflightHTTP(urlString: targetURL) { [weak self] reachable in
+                    DispatchQueue.main.async {
+                        guard let self = self, self.tunnelStartGeneration == generation else { return }
+                        self.splashWindow.close()
+                        if reachable {
+                            if reuseWindows && !self.browserWindows.isEmpty {
+                                // Fix #10: reuse every existing WKWebView for session continuity.
+                                for win in self.browserWindows {
+                                    win.reconnectInPlace(targetURL: targetURL)
+                                }
+                                self.browserWindows.last?.window?.makeKeyAndOrderFront(nil)
+                                self.setOfflineBadge(false)
+                            } else {
+                                self.openBrowser(
+                                    targetURL: targetURL,
+                                    mode: "direct",
+                                    sshHost: nil,
+                                    localPort: nil
+                                )
+                            }
+                        } else {
+                            self.browserWindows.removeAll()
+                            self.showErrorWindow(targetURL: targetURL, mode: "direct")
+                        }
                     }
                 }
             }
-        } else {
-            preflightHTTP(urlString: targetURL) { reachable in
-                DispatchQueue.main.async {
-                    self.splashWindow.close()
-                    if reachable {
-                        if reuseWindows && !self.browserWindows.isEmpty {
-                            // Fix #10: reuse every existing WKWebView for session continuity.
-                            for win in self.browserWindows {
-                                win.reconnectInPlace(targetURL: targetURL)
-                            }
-                            self.browserWindows.last?.window?.makeKeyAndOrderFront(nil)
-                            self.setOfflineBadge(false)
-                        } else {
-                            self.openBrowser(
-                                targetURL: targetURL,
-                                mode: "direct",
-                                sshHost: nil,
-                                localPort: nil
-                            )
-                        }
-                    } else {
-                        self.browserWindows.removeAll()
-                        self.showErrorWindow(targetURL: targetURL, mode: "direct")
-                    }
-                }
-            }
+        }
+
+        // A second reconnect request while a prior ssh process is exiting replaces
+        // the pending request instead of racing another bind on the same local port.
+        pendingTunnelStart = beginConnection
+        guard !waitingForPreviousTunnelExit else { return }
+        guard let previousManager = tunnelManager else {
+            let start = pendingTunnelStart
+            pendingTunnelStart = nil
+            start?()
+            return
+        }
+        tunnelManager = nil
+        waitingForPreviousTunnelExit = true
+        previousManager.stop { [weak self] in
+            guard let self = self else { return }
+            self.waitingForPreviousTunnelExit = false
+            let start = self.pendingTunnelStart
+            self.pendingTunnelStart = nil
+            start?()
         }
     }
 

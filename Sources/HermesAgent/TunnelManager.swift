@@ -34,6 +34,8 @@ class TunnelManager {
             "-N",
             "-o", "StrictHostKeyChecking=accept-new",
             "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=3",
             "-L", "\(localPort):\(remoteHost):\(remotePort)",
             "\(user)@\(host)",
         ]
@@ -77,16 +79,41 @@ class TunnelManager {
         }
     }
 
-    func stop() {
+    /// Stop the SSH process and invoke `completion` only after it has released
+    /// its local forwarding socket. Starting a replacement immediately after
+    /// `terminate()` can race: the old process still owns the port, the new
+    /// process exits under ExitOnForwardFailure, and a probe can briefly pass
+    /// through the old tunnel. That produces a false connected state followed
+    /// by an apparently spontaneous disconnect.
+    func stop(completion: @escaping () -> Void = {}) {
         monitorTimer?.invalidate()
         monitorTimer = nil
-        guard let p = process else { return }
-        let pid = p.processIdentifier
-        p.terminate()
-        DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) {
-            if p.isRunning { kill(pid, SIGKILL) }
+        guard let p = process else {
+            completion()
+            return
         }
         process = nil
+        guard p.isRunning else {
+            completion()
+            return
+        }
+
+        let pid = p.processIdentifier
+        p.terminate()
+        DispatchQueue.global().async {
+            let gracefulDeadline = Date().addingTimeInterval(1.0)
+            while p.isRunning && Date() < gracefulDeadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if p.isRunning {
+                kill(pid, SIGKILL)
+                let forcedDeadline = Date().addingTimeInterval(0.5)
+                while p.isRunning && Date() < forcedDeadline {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+            }
+            DispatchQueue.main.async(execute: completion)
+        }
     }
 
     private func startMonitoring() {

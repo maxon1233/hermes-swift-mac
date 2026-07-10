@@ -97,6 +97,8 @@ final class SSHArgumentTests: XCTestCase {
             "-N",
             "-o", "StrictHostKeyChecking=accept-new",
             "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=3",
             "-L", "\(localPort):\(remoteHost):\(remotePort)",
             "\(user)@\(host)",
         ]
@@ -110,6 +112,12 @@ final class SSHArgumentTests: XCTestCase {
     func testExitOnForwardFailurePresent() {
         let args = buildSSHArgs(user: "hermes", host: "example.com", localPort: 8787, remoteHost: "localhost", remotePort: 8787)
         XCTAssertTrue(args.contains("ExitOnForwardFailure=yes"), "ExitOnForwardFailure=yes must be in SSH args")
+    }
+
+    func testKeepaliveOptionsPresent() {
+        let args = buildSSHArgs(user: "hermes", host: "example.com", localPort: 8787, remoteHost: "localhost", remotePort: 8787)
+        XCTAssertTrue(args.contains("ServerAliveInterval=30"), "SSH tunnel must send keepalives")
+        XCTAssertTrue(args.contains("ServerAliveCountMax=3"), "SSH tunnel must fail deterministically after missed keepalives")
     }
 
     func testNFlagPresent() {
@@ -145,8 +153,8 @@ final class SSHArgumentTests: XCTestCase {
 
     func testArgumentCount() {
         let args = buildSSHArgs(user: "hermes", host: "example.com", localPort: 8787, remoteHost: "localhost", remotePort: 8787)
-        // Expected: ["-N", "-o", "StrictHostKeyChecking=accept-new", "-o", "ExitOnForwardFailure=yes", "-L", "8787:localhost:8787", "hermes@example.com"]
-        XCTAssertEqual(args.count, 8, "SSH args array should have exactly 8 elements")
+        // Expected: -N, four option/value pairs, -L forwarding, and user@host.
+        XCTAssertEqual(args.count, 12, "SSH args should include forwarding and keepalive options")
     }
 }
 
